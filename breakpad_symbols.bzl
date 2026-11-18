@@ -24,6 +24,8 @@ writes the symbol files into a zip with the layout that symbol servers and
 `minidump_stackwalk` expect:
 
   `<module_name>/<debug_id>/<module_name>.sym`
+
+`//symbol_tools:upload_symbols` uploads such a zip to a symbol server.
 """
 
 load("@bazel_skylib//lib:paths.bzl", "paths")

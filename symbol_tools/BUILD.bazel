@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Tools that package Breakpad symbol files. The rules that use them are in
-# //:breakpad_symbols.bzl.
+# Tools that package and upload Breakpad symbol files. The packaging rules that
+# use them are in //:breakpad_symbols.bzl. See README.md.
 
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load(":rlocation.bzl", "executable_rlocation")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -30,4 +31,26 @@ py_test(
     srcs = ["symbol_zipper_test.py"],
     data = ["symbol_zipper.py"],
     deps = [":symbol_zipper"],
+)
+
+# Records where sym_upload is in runfiles; its file name differs per platform.
+executable_rlocation(
+    name = "sym_upload_location",
+    executable = "//:sym_upload",
+    visibility = ["//visibility:private"],
+)
+
+# Usage: bazel run @breakpad//symbol_tools:upload_symbols -- --help
+py_binary(
+    name = "upload_symbols",
+    srcs = ["upload_symbols.py"],
+    data = [":sym_upload_location"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
+    name = "upload_symbols_test",
+    size = "small",
+    srcs = ["upload_symbols_test.py"],
+    deps = [":upload_symbols"],
 )
