@@ -17,6 +17,15 @@ and processes `bin/launcher`, the output will be at:
   `bazel-bin/emulator/extract_symbols/<hash(bin)>/launcher.sym`
 
 These files are returned in the `DefaultInfo` provider of the rule.
+
+### Packaging
+`breakpad_symbols_pkg` runs `breakpad_symbols` and then `symbol_zipper`, which
+writes the symbol files into a zip with the layout that symbol servers and
+`minidump_stackwalk` expect:
+
+  `<module_name>/<debug_id>/<module_name>.sym`
+
+`//symbol_tools:upload_symbols` uploads such a zip to a symbol server.
 """
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
@@ -28,6 +37,7 @@ load(
     "collect_pdb_aspect",
     "gen_dsym_aspect",
 )
+load("@rules_pkg//pkg:providers.bzl", "PackageVariablesInfo")
 
 visibility(["public"])
 
@@ -179,3 +189,158 @@ breakpad_symbols = rule(
         "_target_windows": attr.label(default = "@platforms//os:windows"),
     },
 )
+
+def _substitute_package_variables(ctx, attribute_value):
+    """Expands `{name}` and `$(name)` in `attribute_value`.
+
+    Values come from `ctx.var` and from the optional `package_variables`
+    attribute. Taken from rules_pkg (pkg/private/util.bzl).
+
+    Args:
+      ctx: The rule context.
+      attribute_value: The string to expand.
+
+    Returns:
+      The expanded string.
+    """
+    if not attribute_value:
+        return attribute_value
+
+    if type(attribute_value) != "string":
+        fail("attempt to substitute package_variables in the attribute value %s which is not a string" % attribute_value)
+    vars = dict(ctx.var)
+    if ctx.attr.package_variables:
+        package_variables = ctx.attr.package_variables[PackageVariablesInfo]
+        vars.update(package_variables.values)
+
+    # Map $(var) to {var}, then let format() substitute. The loop counts "$("
+    # so that unrelated parentheses are left alone.
+    for _ in range(attribute_value.count("$(")):
+        if attribute_value.find(")") == -1:
+            fail("mismatched variable declaration")
+
+        attribute_value = attribute_value.replace("$(", "{", 1)
+        attribute_value = attribute_value.replace(")", "}", 1)
+
+    return attribute_value.format(**vars)
+
+def _symbol_zipper_impl(ctx):
+    """Packages Breakpad symbol files into a zip archive.
+
+    The archive uses the layout that symbol servers and `minidump_stackwalk`
+    expect:
+
+        <module_name>/<debug_id>/<module_name>.sym
+
+    Args:
+        ctx: The rule context.
+
+    Returns:
+        A list containing a `DefaultInfo` provider with the output zip file.
+    """
+    output_name = _substitute_package_variables(ctx, ctx.attr.package_file_name)
+    default_output = ctx.outputs.out
+    output_file = ctx.actions.declare_file(output_name)
+    ctx.actions.symlink(output = default_output, target_file = output_file)
+
+    all_inputs = ctx.files.symbols
+
+    args = ctx.actions.args()
+    args.add("-o", output_file.path)
+    args.add("-c", str(ctx.attr.compression_level))
+    args.add("-t", "315532800")  # 1980-01-01, the earliest time a zip can store.
+    args.add("--sevenzip", ctx.executable._sevenzip.path)
+    args.add_all([input.path for input in all_inputs])
+    args.set_param_file_format("multiline")
+    args.use_param_file("@%s")
+
+    ctx.actions.run(
+        mnemonic = "SymbolZip",
+        inputs = all_inputs,
+        executable = ctx.executable._symbol_zipper_exe,
+        tools = [ctx.attr._sevenzip[DefaultInfo].files_to_run],
+        arguments = [args],
+        outputs = [output_file],
+        env = {
+            "LANG": "en_US.UTF-8",
+            "LC_CTYPE": "UTF-8",
+            "PYTHONIOENCODING": "UTF-8",
+            "PYTHONUTF8": "1",
+            "TZ": "UTC",
+        },
+        use_default_shell_env = True,
+    )
+    return [DefaultInfo(files = depset([output_file]))]
+
+symbol_zipper = rule(
+    implementation = _symbol_zipper_impl,
+    attrs = {
+        "symbols": attr.label_list(
+            allow_files = True,
+            mandatory = True,
+            doc = "The list of symbol files.",
+        ),
+        "compression_level": attr.int(
+            default = 1,
+            doc = "The compression level to use (0-9). 0 is uncompressed, 1 is fastest.",
+        ),
+        "package_file_name": attr.string(
+            mandatory = True,
+            doc = "The name of the zip file. `{name}` and `$(name)` expand to `package_variables` and make variables.",
+        ),
+        "package_variables": attr.label(
+            doc = "A target that provides `PackageVariablesInfo` for `package_file_name`.",
+            providers = [PackageVariablesInfo],
+        ),
+        "out": attr.output(
+            doc = """output file name. Default: name + ".zip".""",
+            mandatory = True,
+        ),
+        "_symbol_zipper_exe": attr.label(
+            default = Label("//symbol_tools:symbol_zipper"),
+            allow_files = True,
+            executable = True,
+            cfg = "exec",
+            doc = "The symbol_zipper executable.",
+        ),
+        "_sevenzip": attr.label(
+            default = Label("@sevenzip//:7za"),
+            executable = True,
+            cfg = "exec",
+            doc = "The 7za executable.",
+        ),
+    },
+)
+
+def breakpad_symbols_pkg(name, binaries, package_file_name, package_variables = None, ignore_paths_with_suffix = None, compression_level = 1):
+    """Creates a zip file with breakpad symbols.
+
+    This macro first extracts symbols from the given binaries using the
+    `breakpad_symbols` rule. Then, it uses `symbol_zipper` to package the
+    extracted symbols into a zip file.
+
+    Args:
+        name: The name of the rule.
+        binaries: The list of binaries to extract symbols from.
+        package_file_name: The name of the output zip file.
+        package_variables: A target that provides `PackageVariablesInfo` for
+            `package_file_name`. Optional.
+        ignore_paths_with_suffix: A list of suffixes that should cause the binary to be ignored.
+        compression_level: The compression level (0-9) to use for the zip archive. Defaults to 1.
+    """
+    extract = name + "_extract"
+    breakpad_symbols(
+        name = extract,
+        tags = ["manual"],
+        binaries = binaries,
+        ignore_paths_with_suffix = ignore_paths_with_suffix or [],
+    )
+    symbol_zipper(
+        name = name,
+        out = name + ".zip",
+        symbols = [extract],
+        tags = ["manual"],
+        compression_level = compression_level,
+        package_file_name = package_file_name,
+        package_variables = package_variables,
+    )
