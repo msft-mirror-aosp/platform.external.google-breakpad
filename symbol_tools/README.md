@@ -43,6 +43,8 @@ bazel run @breakpad//symbol_tools:upload_symbols -- \
 - The key is read from `--key-file` or from the variable named by `--key-env`
   (default `BREAKPAD_SYMBOL_SERVER_KEY`). It is never logged.
 - Files the server already has count as uploaded, so a rerun is safe.
+- Failed `sym_upload` runs are retried twice (after 5 s and 30 s, 3 attempts
+  total), logging a warning with the redacted output before each retry.
 - The tool exits with 1 if any upload fails. `--ignore-failures` logs the
   failures and exits with 0.
 

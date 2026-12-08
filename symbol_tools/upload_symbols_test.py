@@ -11,11 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
 import subprocess
 import tempfile
 import threading
 import unittest
 import zipfile
+from collections import Counter
 from pathlib import Path
 
 from symbol_tools import upload_symbols
@@ -34,19 +36,27 @@ def write_sym(path: Path, module: str = "libfoo.so", debug_id: str = "ABCDEF0123
 
 
 class FakeRunner:
-    """Records sym_upload commands and returns a scripted exit code per file name."""
+    """Records sym_upload commands and returns scripted exit codes per file name."""
 
     def __init__(self, exit_codes=None, output=""):
         self.commands = []
         self.exit_codes = exit_codes or {}
         self.output = output
+        self._call_counts = {}
         self._lock = threading.Lock()
 
     def __call__(self, command):
+        symbol_file = next((arg for arg in command if arg.endswith(".sym")), "")
+        name = Path(symbol_file).name
         with self._lock:
             self.commands.append(list(command))
-        symbol_file = next((arg for arg in command if arg.endswith(".sym")), "")
-        code = self.exit_codes.get(Path(symbol_file).name, 0)
+            call_index = self._call_counts.get(name, 0)
+            self._call_counts[name] = call_index + 1
+        scripted = self.exit_codes.get(name, 0)
+        if isinstance(scripted, int):
+            code = scripted
+        else:
+            code = scripted[min(call_index, len(scripted) - 1)]
         return subprocess.CompletedProcess(command, code, stdout="", stderr=self.output)
 
 
@@ -164,13 +174,25 @@ class MainTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_main(self, *args, runner, environ=None):
+    def run_main(self, *args, runner, environ=None, sleeps=None):
+        sleep_lock = threading.Lock()
+        recorded = [] if sleeps is None else sleeps
+
+        def fake_sleep(seconds):
+            with sleep_lock:
+                recorded.append(seconds)
+
         return upload_symbols.main(
             ["--sym-upload", "/bin/sym_upload", *args],
             environ=self.environ if environ is None else environ,
             runner=runner,
             windows=False,
+            sleep=fake_sleep,
         )
+
+    @staticmethod
+    def call_counts(runner):
+        return Counter(Path(command[5]).name for command in runner.commands)
 
     def test_uploads_every_file_to_every_server(self):
         runner = FakeRunner()
@@ -186,27 +208,108 @@ class MainTest(unittest.TestCase):
 
     def test_already_present_counts_as_success(self):
         runner = FakeRunner(exit_codes={"a.sym": upload_symbols.ALREADY_PRESENT_EXIT_CODE})
+        sleeps = []
 
-        self.assertEqual(self.run_main("--server", PROD, str(self.symbols), runner=runner), 0)
+        with self.assertLogs(upload_symbols.logger, level="INFO") as logs:
+            code = self.run_main("--server", PROD, str(self.symbols), runner=runner, sleeps=sleeps)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.call_counts(runner), {"a.sym": 1, "b.sym": 1})
+        self.assertEqual(sleeps, [])
+        self.assertEqual([r for r in logs.records if r.levelno >= logging.WARNING], [])
+
+    def test_retries_failed_upload_and_succeeds(self):
+        runner = FakeRunner(
+            exit_codes={"b.sym": [1, 0]},
+            output="Failed to send symbol file: Response code 504",
+        )
+        sleeps = []
+
+        with self.assertLogs(upload_symbols.logger, level="WARNING") as logs:
+            code = self.run_main("--server", PROD, str(self.symbols), runner=runner, sleeps=sleeps)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.call_counts(runner), {"a.sym": 1, "b.sym": 2})
+        self.assertEqual(sleeps, [upload_symbols.RETRY_DELAYS_SECONDS[0]])
+        warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+        errors = [r.getMessage() for r in logs.records if r.levelno >= logging.ERROR]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(errors, [])
+        self.assertIn("b.sym", warnings[0])
+        self.assertIn(PROD, warnings[0])
+        self.assertIn("exit code 1", warnings[0])
+        self.assertIn("attempt 1 of 3", warnings[0])
+        self.assertIn("Response code 504", warnings[0])
+
+    def test_retries_until_final_attempt_and_accepts_already_present(self):
+        runner = FakeRunner(
+            exit_codes={"b.sym": [1, 1, upload_symbols.ALREADY_PRESENT_EXIT_CODE]},
+            output="Failed to send symbol file: Response code 502",
+        )
+        sleeps = []
+
+        with self.assertLogs(upload_symbols.logger, level="WARNING") as logs:
+            code = self.run_main("--server", PROD, str(self.symbols), runner=runner, sleeps=sleeps)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.call_counts(runner), {"a.sym": 1, "b.sym": 3})
+        self.assertEqual(sleeps, list(upload_symbols.RETRY_DELAYS_SECONDS))
+        warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+        errors = [r.getMessage() for r in logs.records if r.levelno >= logging.ERROR]
+        self.assertEqual(len(warnings), 2)
+        self.assertEqual(errors, [])
+        self.assertIn("attempt 1 of 3", warnings[0])
+        self.assertIn("attempt 2 of 3", warnings[1])
+
+    def test_retry_warning_redacts_key_and_omits_command(self):
+        runner = FakeRunner(
+            exit_codes={"b.sym": [1, 0]},
+            output=f"Response code 503 for key {KEY}",
+        )
+        sleeps = []
+
+        with self.assertLogs(upload_symbols.logger, level="WARNING") as logs:
+            code = self.run_main("--server", PROD, str(self.symbols), runner=runner, sleeps=sleeps)
+
+        self.assertEqual(code, 0)
+        warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Response code 503", warnings[0])
+        self.assertIn(upload_symbols.REDACTED, warnings[0])
+        self.assertNotIn(KEY, warnings[0])
+        self.assertNotIn("/bin/sym_upload", warnings[0])
+        self.assertNotIn("sym-upload-v2", warnings[0])
 
     def test_failure_returns_1_and_redacts_key(self):
         runner = FakeRunner(exit_codes={"b.sym": 1}, output=f"HTTP 403 for key {KEY}")
+        sleeps = []
 
-        with self.assertLogs(level="ERROR") as logs:
-            code = self.run_main("--server", PROD, str(self.symbols), runner=runner)
+        with self.assertLogs(upload_symbols.logger, level="WARNING") as logs:
+            code = self.run_main("--server", PROD, str(self.symbols), runner=runner, sleeps=sleeps)
 
         self.assertEqual(code, 1)
-        text = "\n".join(logs.output)
-        self.assertIn("b.sym", text)
-        self.assertIn(upload_symbols.REDACTED, text)
-        self.assertNotIn(KEY, text)
+        expected_attempts = len(upload_symbols.RETRY_DELAYS_SECONDS) + 1
+        self.assertEqual(self.call_counts(runner), {"a.sym": 1, "b.sym": expected_attempts})
+        self.assertEqual(sleeps, list(upload_symbols.RETRY_DELAYS_SECONDS))
+        warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+        errors = [r.getMessage() for r in logs.records if r.levelno == logging.ERROR]
+        self.assertEqual(len(warnings), len(upload_symbols.RETRY_DELAYS_SECONDS))
+        self.assertTrue(errors)
+        error_text = "\n".join(errors)
+        self.assertIn("b.sym", error_text)
+        self.assertIn(upload_symbols.REDACTED, error_text)
+        self.assertNotIn(KEY, "\n".join(logs.output))
 
     def test_ignore_failures_returns_0(self):
         runner = FakeRunner(exit_codes={"b.sym": 1})
+        sleeps = []
 
-        code = self.run_main("--server", PROD, "--ignore-failures", str(self.symbols), runner=runner)
+        code = self.run_main("--server", PROD, "--ignore-failures", str(self.symbols), runner=runner, sleeps=sleeps)
 
         self.assertEqual(code, 0)
+        expected_attempts = len(upload_symbols.RETRY_DELAYS_SECONDS) + 1
+        self.assertEqual(self.call_counts(runner), {"a.sym": 1, "b.sym": expected_attempts})
+        self.assertEqual(sleeps, list(upload_symbols.RETRY_DELAYS_SECONDS))
 
     def test_missing_key_fails_before_uploading(self):
         runner = FakeRunner()
@@ -232,10 +335,22 @@ class MainTest(unittest.TestCase):
         self.assertEqual(len(runner.commands), 2)
 
     def test_unstartable_sym_upload_is_a_failure(self):
+        calls = []
+        lock = threading.Lock()
+        sleeps = []
+
         def runner(command):
+            with lock:
+                calls.append(list(command))
             raise FileNotFoundError(2, "No such file or directory", command[0])
 
-        self.assertEqual(self.run_main("--server", PROD, str(self.symbols), runner=runner), 1)
+        with self.assertLogs(upload_symbols.logger, level="WARNING") as logs:
+            code = self.run_main("--server", PROD, str(self.symbols), runner=runner, sleeps=sleeps)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeps, [])
+        self.assertEqual([r for r in logs.records if r.levelno == logging.WARNING], [])
 
 
 class FindSymUploadTest(unittest.TestCase):
