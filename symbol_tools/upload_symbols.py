@@ -14,8 +14,9 @@
 """Uploads Breakpad symbol files to one or more crash symbol servers.
 
 Inputs can be symbol zips (as made by breakpad_symbols_pkg), directories that
-contain .sym files, or single .sym files. The tool runs sym_upload once per
-file and server. A file that the server already has counts as uploaded.
+contain .sym files, or single .sym files. The tool runs sym_upload for each
+file and server, retrying failed runs. A file that the server already has
+counts as uploaded.
 
 Example:
 
@@ -37,6 +38,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -51,10 +53,13 @@ ALREADY_PRESENT_EXIT_CODE = 2
 # Written by //symbol_tools:sym_upload_location, relative to this repository.
 SYM_UPLOAD_LOCATION = "symbol_tools/sym_upload_location.rlocation"
 REDACTED = "******"
+# Pauses in seconds before each retry of a failed sym_upload run (3 attempts total).
+RETRY_DELAYS_SECONDS: tuple[float, ...] = (5, 30)
 
 logger = logging.getLogger(__name__)
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess]
+Sleeper = Callable[[float], None]
 
 
 class UploadError(Exception):
@@ -218,13 +223,40 @@ def run_command(command: Sequence[str]) -> subprocess.CompletedProcess:
     )
 
 
-def _upload_one(runner: Runner, command: Sequence[str], symbol_file: Path, server: str, key: str) -> UploadResult:
-    try:
-        process = runner(command)
-    except OSError as exc:
-        return UploadResult(symbol_file, server, -1, f"cannot start {command[0]}: {exc}")
-    output = redact(f"{process.stdout or ''}{process.stderr or ''}", key).strip()
-    return UploadResult(symbol_file, server, process.returncode, output)
+def _upload_one(
+    runner: Runner,
+    command: Sequence[str],
+    symbol_file: Path,
+    server: str,
+    key: str,
+    *,
+    retry_delays: Sequence[float] = RETRY_DELAYS_SECONDS,
+    sleep: Sleeper = time.sleep,
+) -> UploadResult:
+    total_attempts = len(retry_delays) + 1
+    attempt = 1
+    while True:
+        try:
+            process = runner(command)
+        except OSError as exc:
+            return UploadResult(symbol_file, server, -1, f"cannot start {command[0]}: {exc}")
+        output = redact(f"{process.stdout or ''}{process.stderr or ''}", key).strip()
+        result = UploadResult(symbol_file, server, process.returncode, output)
+        if result.ok or attempt >= total_attempts:
+            return result
+        delay = retry_delays[attempt - 1]
+        logger.warning(
+            "Upload of %s to %s failed on attempt %d of %d with exit code %d; retrying in %gs: %s",
+            _display_name(symbol_file),
+            server,
+            attempt,
+            total_attempts,
+            result.returncode,
+            delay,
+            result.output or "(no output)",
+        )
+        sleep(delay)
+        attempt += 1
 
 
 def upload_all(
@@ -236,6 +268,8 @@ def upload_all(
     windows: bool,
     jobs: int = DEFAULT_JOBS,
     runner: Runner = run_command,
+    retry_delays: Sequence[float] = RETRY_DELAYS_SECONDS,
+    sleep: Sleeper = time.sleep,
 ) -> list[UploadResult]:
     """Uploads every file to every server, jobs at a time."""
     tasks = [(symbol_file, server) for server in servers for symbol_file in files]
@@ -250,6 +284,8 @@ def upload_all(
                 symbol_file,
                 server,
                 key,
+                retry_delays=retry_delays,
+                sleep=sleep,
             )
             for symbol_file, server in tasks
         ]
@@ -355,6 +391,7 @@ def main(
     environ: Mapping[str, str] | None = None,
     runner: Runner = run_command,
     windows: bool | None = None,
+    sleep: Sleeper = time.sleep,
 ) -> int:
     environ = os.environ if environ is None else environ
     windows = os.name == "nt" if windows is None else windows
@@ -390,6 +427,7 @@ def main(
                 windows=windows,
                 jobs=args.jobs,
                 runner=runner,
+                sleep=sleep,
             )
             for result in results:
                 logger.debug(
